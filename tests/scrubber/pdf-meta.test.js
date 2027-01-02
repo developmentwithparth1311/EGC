@@ -153,6 +153,40 @@ check('blanks a closed metadata literal string containing the text endobj', () =
   assert.strictEqual(inspectPdf(r.cleaned).suspicious, false);
 });
 
+check('steps past << opener so > before endobj inside a literal does not cut off the Info object', () => {
+  const buf = pdfWithInfo('/Title (> endobj) /Author (Jane Doe)');
+  const r = cleanPdf(buf);
+  assert.ok(r.removed.includes('pdf:Title'));
+  assert.ok(r.removed.includes('pdf:Author'));
+  assert.strictEqual(r.cleaned.length, buf.length);
+  const text = r.cleaned.toString('latin1');
+  assert.ok(!text.includes('> endobj'));
+  assert.ok(!text.includes('Jane Doe'));
+  assert.strictEqual(inspectPdf(r.cleaned).suspicious, false);
+});
+
+check('wrapped literal strings with lines starting with trailer or xref are still blanked', () => {
+  const buf = pdfWithInfo('/Subject (Watch the\ntrailer tonight) /Keywords (See the\nxref section)');
+  const r = cleanPdf(buf);
+  assert.ok(r.removed.includes('pdf:Subject'));
+  assert.ok(r.removed.includes('pdf:Keywords'));
+  assert.strictEqual(r.cleaned.length, buf.length);
+  const text = r.cleaned.toString('latin1');
+  assert.ok(!text.includes('Watch the'));
+  assert.ok(!text.includes('trailer tonight'));
+  assert.ok(!text.includes('xref section'));
+  assert.strictEqual(inspectPdf(r.cleaned).suspicious, false);
+});
+
+check('does not treat a PDF Name /endobj inside the Info dictionary as the endobj keyword', () => {
+  const buf = pdfWithInfo('/endobj /True /Author (Jane Doe)');
+  const r = cleanPdf(buf);
+  assert.ok(r.removed.includes('pdf:Author'));
+  assert.strictEqual(r.cleaned.length, buf.length);
+  assert.ok(!r.cleaned.toString('latin1').includes('Jane Doe'));
+  assert.strictEqual(inspectPdf(r.cleaned).suspicious, false);
+});
+
 check('unclosed literal string in Info never corrupts following objects or streams', () => {
   const streamObj = '2 0 obj\n<< /Length 14 >>\nstream\nIMPORTANT)DATA\nendstream\nendobj\n';
   const buf = pdfWithInfo('/Title (unclosed', streamObj);

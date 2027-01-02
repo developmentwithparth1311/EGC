@@ -15,6 +15,7 @@
 const PDF_META_KEYS = ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer', 'CreationDate', 'ModDate'];
 
 const SPACE = 0x20;
+const SLASH = 0x2f;
 const BACKSLASH = 0x5c;
 const LPAREN = 0x28;
 const RPAREN = 0x29;
@@ -151,14 +152,29 @@ function isObjectHeaderAt(bytes, pos) {
   return matchesTokenAt(bytes, objStart, OBJ_KW);
 }
 
+// True when `pos` starts a real `trailer << ...` section.
+function isTrailerSectionAt(bytes, pos) {
+  if (!matchesTokenAt(bytes, pos, TRAILER_KW)) return false;
+  const next = skipWhitespace(bytes, pos + TRAILER_KW.length);
+  return bytes[next] === LANGLE && bytes[next + 1] === LANGLE;
+}
+
+// True when `pos` starts a real `xref` table followed by a subsection digit line.
+function isXrefSectionAt(bytes, pos) {
+  if (!matchesTokenAt(bytes, pos, XREF_KW)) return false;
+  const next = skipWhitespace(bytes, pos + XREF_KW.length);
+  return next < bytes.length && isDigit(bytes[next]);
+}
+
 // True when `pos` starts a top-level PDF section after a line break (`N G obj`,
-// `xref`, `trailer`, or `%%EOF`), used to stop string scanning on unclosed
-// strings before they can consume subsequent objects or streams.
+// `xref` + digit line, `trailer` + `<<`, or `%%EOF`), used to stop string
+// scanning on unclosed strings before they can consume subsequent objects or
+// streams without false-positiving on prose inside wrapped literal strings.
 function isTopLevelBoundary(bytes, pos) {
   if (pos <= 0 || (bytes[pos - 1] !== 0x0a && bytes[pos - 1] !== 0x0d)) return false;
   return isObjectHeaderAt(bytes, pos)
-    || matchesTokenAt(bytes, pos, XREF_KW)
-    || matchesTokenAt(bytes, pos, TRAILER_KW)
+    || isXrefSectionAt(bytes, pos)
+    || isTrailerSectionAt(bytes, pos)
     || matchesTokenAt(bytes, pos, EOF_KW);
 }
 
@@ -190,29 +206,47 @@ function skipClosedHex(bytes, open) {
   return -1;
 }
 
+// If `i` opens a dictionary (`<<`), literal string (`(...)`), or hex string
+// (`<...>`), return the next offset to scan from; otherwise return -1.
+function skipObjectToken(bytes, i) {
+  const byte = bytes[i];
+  if (byte === LPAREN) {
+    const closed = skipClosedLiteral(bytes, i);
+    return closed > 0 ? closed : i + 1;
+  }
+  if (byte === LANGLE) {
+    if (bytes[i + 1] === LANGLE) return i + 2;
+    const closed = skipClosedHex(bytes, i);
+    return closed > 0 ? closed : i + 1;
+  }
+  return -1;
+}
+
+// True when `pos` holds the standalone `endobj` keyword (not a PDF Name like
+// `/endobj`, which starts with `/`).
+function isEndObjAt(bytes, pos, bodyStart) {
+  if (pos > bodyStart) {
+    const prev = bytes[pos - 1];
+    if (prev === SLASH || !isPdfBoundary(prev)) return false;
+  }
+  return matchesTokenAt(bytes, pos, END_OBJ);
+}
+
 // Locate the end of an object starting after `num gen obj`, skipping closed
-// literal/hex strings so `endobj` inside a string value does not truncate the
-// object prematurely. Never crosses into a following top-level PDF section
-// (`N G obj`, `xref`, `trailer`, `%%EOF`) so an object missing `endobj` cannot
-// expand into subsequent objects or streams.
+// literal/hex strings and dictionary openers (`<<`) so `endobj` inside a
+// string value does not truncate the object prematurely. Never crosses into a
+// following top-level PDF section so an object missing `endobj` cannot expand
+// into subsequent objects or streams.
 function findObjectEnd(bytes, bodyStart) {
   let i = bodyStart;
   while (i < bytes.length) {
     if (i > bodyStart && isTopLevelBoundary(bytes, i)) return -1;
-    const byte = bytes[i];
-    if (byte === LPAREN) {
-      const closed = skipClosedLiteral(bytes, i);
-      i = closed > 0 ? closed : i + 1;
+    const skipped = skipObjectToken(bytes, i);
+    if (skipped > 0) {
+      i = skipped;
       continue;
     }
-    if (byte === LANGLE && bytes[i + 1] !== LANGLE) {
-      const closed = skipClosedHex(bytes, i);
-      i = closed > 0 ? closed : i + 1;
-      continue;
-    }
-    if ((i === bodyStart || isPdfBoundary(bytes[i - 1])) && matchesTokenAt(bytes, i, END_OBJ)) {
-      return i + END_OBJ.length;
-    }
+    if (isEndObjAt(bytes, i, bodyStart)) return i + END_OBJ.length;
     i += 1;
   }
   return -1;
